@@ -5,16 +5,18 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from tsc.data import find_dataset_root, load_dataset, preprocess_image, split_dataset
+from tsc.data import find_dataset_root, load_dataset, load_official_test, preprocess_image, split_dataset
 from tsc.model import build_model
-from tsc.synthetic import make_synthetic_dataset
+from tsc.synthetic import make_synthetic_dataset, make_synthetic_test
 
 
 @pytest.fixture(scope="session")
 def data_dir(tmp_path_factory):
     d = tmp_path_factory.mktemp("raw") / "wrapper" / "Train"  # nested on purpose
     make_synthetic_dataset(d, n_classes=4, per_class=200)
-    return d.parent.parent
+    root = d.parent.parent
+    make_synthetic_test(root, n_classes=4, n=120)
+    return root
 
 
 def test_root_discovery_handles_wrapper_folders(data_dir):
@@ -32,11 +34,29 @@ def test_preprocess_shape_dtype():
 
 
 def test_load_and_split_stratified(data_dir):
-    X, y, names, skipped = load_dataset(data_dir, 32)
+    X, y, names, skipped, groups = load_dataset(data_dir, 32)
     assert X.shape == (800, 32, 32, 3) and names == ["0", "1", "2", "3"] and skipped == 0
     (a, ya), (b, yb), (c, yc) = split_dataset(X, y)
     assert len(a) + len(b) + len(c) == 800
     assert set(ya) == set(yb) == set(yc) == {0, 1, 2, 3}
+
+
+def test_group_split_keeps_tracks_together(data_dir):
+    X, y, names, _, groups = load_dataset(data_dir, 32)
+    assert len(set(groups)) == 80  # 4 classes x 20 tracks of 10 frames
+    idx = np.arange(len(y))
+    (a, _), (b, _), (c, _) = split_dataset(idx, y, groups)  # pass indices as "X" to track membership
+    ga, gb, gc = (set(groups[s]) for s in (a, b, c))
+    assert not (ga & gb) and not (ga & gc) and not (gb & gc)
+    assert len(a) + len(b) + len(c) == 800
+    assert set(y[a]) == set(y[b]) == set(y[c]) == {0, 1, 2, 3}
+
+
+def test_official_test_loading(data_dir):
+    _, _, names, _, _ = load_dataset(data_dir, 32)
+    Xt, yt = load_official_test(data_dir, names, 32)
+    assert Xt.shape == (120, 32, 32, 3) and set(yt) <= {0, 1, 2, 3}
+    assert load_official_test(data_dir / "wrapper", names, 32) is None  # no Test.csv there
 
 
 def test_model_output(data_dir):
@@ -49,6 +69,7 @@ def test_train_and_serve_end_to_end(data_dir, tmp_path, monkeypatch):
 
     out = tmp_path / "models"
     _, res = train.run(data_dir, out, img_size=32, epochs=30, batch_size=32, patience=30)
+    assert res["test_source"] == "official Test.csv" and res["n_test"] == 120
     assert res["accuracy"] > 0.85  # trivially separable synthetic data
     for f in ("model.keras", "labels.json", "config.json", "metrics.json"):
         assert (out / f).exists()

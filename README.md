@@ -48,7 +48,7 @@ The data loader looks for the folder whose sub-folders are the classes, so extra
 |---|---|---|
 | Resize | 48x48, `INTER_AREA` | fixed input; area interpolation is right for downscaling |
 | Contrast | CLAHE on the LAB lightness channel | road images are often dark or washed out; colour is preserved (it matters for signs) |
-| Split | stratified 70/15/15 | every class present in every split; test set used once |
+| Split | track-aware stratified train/val (`StratifiedGroupKFold`), official `Test.csv` as test set | GTSRB files are `<class>_<track>_<frame>`: ~30 near-identical frames per physical sign. A random split would leak them across train and test and inflate scores |
 | Augmentation | small rotation, zoom, shift, contrast; **no flips** | left/right signs are different classes |
 | Imbalance | balanced class weights | sign datasets are skewed; report macro-F1 as well as accuracy |
 | Model | 3 conv blocks (2x Conv+BN+ReLU), GAP, dropout | small, fast on CPU |
@@ -57,7 +57,7 @@ Scaling to [0, 1] lives inside the model, so training and serving share identica
 
 ## Results
 
-Fill this in after running the notebook on the real dataset (`models/metrics.json` has the numbers):
+Fill this in after running the notebook on the real dataset (`models/metrics.json` has the numbers; test set = the dataset's official `Test.csv`):
 
 | Metric (test set) | Value |
 |---|---|
@@ -85,7 +85,7 @@ docker run -p 8000:8000 traffic-sign-api
 pytest -q
 ```
 
-Covers dataset discovery, preprocessing, splitting, a short end-to-end train + serve run on synthetic data, and API error handling (400 on a bad image, 503 when no model is trained).
+Covers dataset discovery, preprocessing, track-aware splitting (no track in two splits), official test-set loading, a short end-to-end train + serve run on synthetic data, and API error handling (400 on a bad image, 503 when no model is trained).
 
 ## Limitations
 

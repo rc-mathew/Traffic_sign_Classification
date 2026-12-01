@@ -19,7 +19,7 @@ md("""
 **Approach**
 1. Load images from class folders, check class balance and image quality
 2. Preprocess: resize to 48x48, CLAHE contrast equalisation (road images are often too dark or washed out)
-3. Stratified train / validation / test split (70 / 15 / 15)
+3. **Track-aware** train / validation split, evaluated on the dataset's **official labelled test set** (`Test.csv`)
 4. CNN with built-in augmentation (no horizontal flips: left/right signs are different classes), class weights for imbalance
 5. Evaluate on the untouched test set: accuracy, macro-F1, per-class report, confusion matrix, error analysis
 6. Save the model for the FastAPI service in this repo
@@ -124,21 +124,54 @@ plt.tight_layout(); plt.show()
 """)
 
 code("""
-X, y, skipped = [], [], 0
+def group_of(path):                      # frames of one physical sign share a group id
+    m = re.match(r"^(\\d+)_(\\d+)_\\d+$", path.stem)
+    return f"{m.group(1)}_{m.group(2)}" if m else str(path)
+
+X, y, groups, skipped = [], [], [], 0
 for idx, d in enumerate(class_dirs):
     for f in sorted(images_in(d), key=lambda p: nat(p.name)):
         img = cv2.imread(str(f), cv2.IMREAD_COLOR)
         if img is None: skipped += 1; continue
-        X.append(preprocess_image(img)); y.append(idx)
-X, y = np.stack(X), np.array(y)
+        X.append(preprocess_image(img)); y.append(idx); groups.append(group_of(f))
+X, y, groups = np.stack(X), np.array(y), np.array(groups)
+print(f"{len(set(groups))} distinct tracks/groups")
 print(f"X {X.shape} {X.dtype} | y {y.shape} | unreadable images skipped: {skipped}")
 """)
 
-md("## 4. Train / validation / test split\nStratified so every class is represented in each split. The test set is touched only once, at the end.")
+md("""## 4. Train / validation / test split
+**Why not a plain random split?** GTSRB images are named `<class>_<track>_<frame>.png`: each *track* is ~30 consecutive frames of one physical sign. Random splitting would put near-identical frames in both train and validation, inflating the scores. Here all frames of a track stay on the same side (`StratifiedGroupKFold`), while still balancing classes.
+
+The test set is the dataset's own `Test.csv` (separate physical signs, never used for training or tuning). If it isn't present, a track-aware hold-out from `Train` is used instead.""")
 code("""
-X_tr, X_tmp, y_tr, y_tmp = train_test_split(X, y, test_size=0.30, stratify=y, random_state=SEED)
-X_val, X_te, y_val, y_te = train_test_split(X_tmp, y_tmp, test_size=0.50, stratify=y_tmp, random_state=SEED)
-print(len(X_tr), len(X_val), len(X_te))
+from sklearn.model_selection import StratifiedGroupKFold
+
+def group_holdout(idx, frac):
+    sgkf = StratifiedGroupKFold(n_splits=max(2, round(1 / frac)), shuffle=True, random_state=SEED)
+    a, b = next(sgkf.split(np.zeros(len(idx)), y[idx], groups[idx]))
+    return idx[a], idx[b]
+
+# official test set (separate physical signs) if the dataset ships one
+test_csv = DATA_DIR / "Test.csv"
+if test_csv.exists():
+    df = pd.read_csv(test_csv); label_of = {n: i for i, n in enumerate(class_names)}
+    Xt, yt = [], []
+    for rel, cid in zip(df["Path"], df["ClassId"]):
+        img = cv2.imread(str(DATA_DIR / rel), cv2.IMREAD_COLOR)
+        if img is not None and str(cid) in label_of:
+            Xt.append(preprocess_image(img)); yt.append(label_of[str(cid)])
+    X_te, y_te = np.stack(Xt), np.array(yt)
+    test_source = "official Test.csv"
+    tr_idx, va_idx = group_holdout(np.arange(len(y)), 0.15)
+else:
+    rest, te_idx = group_holdout(np.arange(len(y)), 0.15)
+    tr_idx, va_idx = group_holdout(rest, 0.15 / 0.85)
+    X_te, y_te = X[te_idx], y[te_idx]
+    test_source = "track-aware hold-out from Train"
+
+X_tr, y_tr, X_val, y_val = X[tr_idx], y[tr_idx], X[va_idx], y[va_idx]
+assert not set(groups[tr_idx]) & set(groups[va_idx]), "track leaked across train/val"
+print(f"train {len(X_tr)} | val {len(X_val)} | test {len(X_te)}  (test = {test_source})")
 
 cw = compute_class_weight("balanced", classes=np.arange(len(class_names)), y=y_tr)
 class_weight = dict(enumerate(cw))
@@ -188,7 +221,7 @@ for ax, k, t in zip(axes, ["loss", "accuracy"], ["Loss", "Accuracy"]):
 plt.tight_layout(); plt.show()
 """)
 
-md("## 7. Evaluation on the held-out test set")
+md("## 7. Evaluation on the test set")
 code("""
 probs = model.predict(X_te, batch_size=256, verbose=0)
 pred = probs.argmax(1)
@@ -232,7 +265,7 @@ MODEL_DIR.mkdir(parents=True, exist_ok=True)
 model.save(MODEL_DIR / "model.keras")
 (MODEL_DIR / "labels.json").write_text(json.dumps(class_names))
 (MODEL_DIR / "config.json").write_text(json.dumps({"img_size": IMG_SIZE}))
-(MODEL_DIR / "metrics.json").write_text(json.dumps({k: float(v) for k, v in metrics.items()}, indent=2))
+(MODEL_DIR / "metrics.json").write_text(json.dumps({**{k: float(v) for k, v in metrics.items()}, "test_source": test_source}, indent=2))
 
 i = int(rng.integers(len(X_te)))
 p = model.predict(X_te[i:i+1], verbose=0)[0]
