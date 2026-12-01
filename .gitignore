@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+.env
+# data and trained artefacts are not versioned
+data/*
+!data/.gitkeep
+models/*
+!models/.gitkeep
+*.zip
